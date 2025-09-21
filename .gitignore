@@ -1,0 +1,5 @@
+.gitlab-ci-local/
+.gitlab-ci-local-variables.yml
+version.env
+/charts/*
+/dist/*

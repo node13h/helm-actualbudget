@@ -1,0 +1,152 @@
+default:
+  interruptible: true
+
+stages:
+  - lint
+  - build
+  - publish
+
+variables:
+  PUBLISH_OCI_REGISTRY: docker.io/alikov
+  DOCKER_HUB_REGISTRY: docker.io
+  QUAY_IO_REGISTRY: quay.io
+  SHELLCHECK_CI_IMAGE: "${DOCKER_HUB_REGISTRY}/koalaman/shellcheck-alpine:v0.11.0"
+  TRIVY_CI_IMAGE: "${DOCKER_HUB_REGISTRY}/aquasec/trivy:0.66.0"
+  HELM_CI_IMAGE: "${DOCKER_HUB_REGISTRY}/alikov/ci-helm:0.1.2"
+  CI_VERSION_TOOLS_IMAGE: "${DOCKER_HUB_REGISTRY}/alikov/ci-version-tools:0.2.7"
+  # https://aquasecurity.github.io/trivy/v0.49/docs/configuration/filtering/#trivyignoreyaml
+  TRIVY_IGNOREFILE: ./.trivyignore.yaml
+  COSIGN_ALLOW_HTTP_REGISTRY: "false"
+  COSIGN_ALLOW_INSECURE_REGISTRY: "false"
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "web"
+    # https://docs.gitlab.com/ci/pipelines/downstream_pipelines/#dynamic-child-pipelines
+    - if: $CI_PIPELINE_SOURCE == "parent_pipeline"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+.with-trivy-cache:
+  variables:
+    TRIVY_CACHE_DIR: ci/cache/trivy
+  cache:
+    - key: trivy
+      paths:
+        - $TRIVY_CACHE_DIR
+
+version:
+  image: "$CI_VERSION_TOOLS_IMAGE"
+  stage: .pre
+  variables:
+    GIT_DEPTH: 0
+  script:
+    - project-version
+        --version-source helm
+        --git-version-tag-prefix v
+        ${CI_COMMIT_TAG:+--git-tag "$CI_COMMIT_TAG"}
+        env-vars | tee version.env
+  artifacts:
+    reports:
+      dotenv: version.env
+
+shellcheck:
+  image: "$SHELLCHECK_CI_IMAGE"
+  stage: lint
+  script:
+    - shellcheck *.sh
+  needs: []
+
+iac-check:
+  extends: .with-trivy-cache
+  stage: lint
+  image:
+    name: "$TRIVY_CI_IMAGE"
+    entrypoint: [""]
+  script:
+    - trivy config --exit-code 3 --helm-values test-values.yaml .
+  needs: []
+
+lint:
+  stage: lint
+  image: "$HELM_CI_IMAGE"
+  script:
+    - helm lint
+  needs: []
+
+check-readme:
+  stage: lint
+  image: "$HELM_CI_IMAGE"
+  script:
+    - if ! diff --color -du README.md <(helm-docs --dry-run); then
+        printf 'README.md is not up to date!\n' >&2;
+        exit 1;
+      fi
+  needs: []
+
+package:
+  stage: build
+  image: "$HELM_CI_IMAGE"
+  script:
+    - helm package ./ --destination dist
+    - tar -tf dist/actualbudget-${VERSION_WITHOUT_BUILD_METADATA}.tgz
+  artifacts:
+    paths:
+      - dist
+
+publish:
+  interruptible: false
+  stage: publish
+  image: "$HELM_CI_IMAGE"
+  script:
+    - if [ -n "${MANUAL_RUN:-}" ] && [ -n "${VERSION_IS_RELEASE:-}" ]; then
+        printf "Publishing release versions manually is forbidden\n";
+        exit 1;
+      fi
+    - if [ -n "${VERSION_IS_RELEASE:-}" ]; then
+        CHANNEL=stable;
+      else
+        CHANNEL=development;
+      fi
+    - curl
+        --fail-with-body
+        --request POST
+        --user gitlab-ci-token:$CI_JOB_TOKEN
+        --form "chart=@dist/actualbudget-${VERSION_WITHOUT_BUILD_METADATA}.tgz"
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/helm/api/${CHANNEL}/charts"'
+  needs:
+    - version
+    - package
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - when: manual
+      allow_failure: true
+      variables:
+        MANUAL_RUN: 1
+
+publish-oci:
+  interruptible: false
+  stage: publish
+  image: "$HELM_CI_IMAGE"
+  script:
+    - set -o pipefail
+    # https://github.com/helm/helm/issues/11735
+    - helm push "dist/actualbudget-${VERSION_WITHOUT_BUILD_METADATA}.tgz"
+                "oci://${PUBLISH_OCI_REGISTRY}"
+      2>&1 | tee helm-output.txt
+    - "digest=$(grep '^Digest: ' helm-output.txt | cut -f 2 -d ' ')"
+    - export REGISTRY_AUTH_FILE=${REGISTRY_AUTH_FILE:-$HELM_REGISTRY_CONFIG}
+    - cosign sign
+             --allow-http-registry="$COSIGN_ALLOW_HTTP_REGISTRY"
+             --allow-insecure-registry="$COSIGN_ALLOW_INSECURE_REGISTRY"
+             --yes
+             --key "$COSIGN_KEY_FILE"
+             "${PUBLISH_OCI_REGISTRY}/actualbudget@${digest}"
+  needs:
+    - version
+    - package
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+    - when: manual
+      allow_failure: true

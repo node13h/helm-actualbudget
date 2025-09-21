@@ -1,0 +1,12 @@
+include:
+  - local: '.gitlab-ci.yml'
+
+readme:
+  stage: .pre
+  image: "$HELM_CI_IMAGE"
+  script:
+    - helm-docs
+  artifacts:
+    paths:
+      - README.md
+    expire_in: 1 day
