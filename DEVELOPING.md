@@ -50,6 +50,7 @@ TRIVY_INSECURE: 'true'
 COSIGN_ALLOW_HTTP_REGISTRY: 'true'
 # cosign will not find Docker Hub credentials if the registry
 # address in the auth file is not https://index.docker.io/v1/
+# See https://github.com/sigstore/cosign/issues/587
 HELM_REGISTRY_CONFIG:
   type: file
   values:
